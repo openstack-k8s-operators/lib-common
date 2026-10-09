@@ -27,7 +27,7 @@ GOVULNCHECK_VERSION ?= v1.9.0
 GOVULNCHECK_IGNORE ?= .govulncheck-ignore
 
 # ENVTEST_K8S_VERSION refers to the version of kubebuilder assets to be downloaded by envtest binary.
-ENVTEST_K8S_VERSION = 1.33
+ENVTEST_K8S_VERSION = 1.35
 SETUP_ENVTEST_VERSION ?= release-0.22
 
 # Number of CPUs to be allocacted for testing
@@ -176,16 +176,16 @@ tidy:
 	for mod in $(shell find modules/ -maxdepth 1 -mindepth 1 -type d); do \
 		set -x; \
 		pushd ./$$mod ; \
-		go mod tidy; \
+		GOWORK=off go mod tidy; \
 		popd; \
 	done
 
 .PHONY: operator-lint
-operator-lint: gowork ## Runs operator-lint
+operator-lint: ## Runs operator-lint
 	GOBIN=$(LOCALBIN) go install github.com/gibizer/operator-lint@v0.3.0
 	for mod in $(shell find modules/ -maxdepth 1 -mindepth 1 -type d); do \
 		set -x ; \
 	        pushd ./$$mod ; \
-        	go vet -vettool=$(LOCALBIN)/operator-lint ./... || exit 1 ; \
+        	GOWORK=off go vet -vettool=$(LOCALBIN)/operator-lint ./... || exit 1 ; \
 	        popd ; \
 	done
