@@ -20,9 +20,12 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -30,13 +33,37 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/strategicpatch"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
+	"github.com/openstack-k8s-operators/lib-common/modules/common/clusterdns"
 	"github.com/openstack-k8s-operators/lib-common/modules/common/helper"
 	"github.com/openstack-k8s-operators/lib-common/modules/common/util"
 	ctrl "sigs.k8s.io/controller-runtime"
+)
+
+var (
+	// ErrUnknownServicePort is returned when a ports override references a Name
+	// that does not match any base Service port.
+	ErrUnknownServicePort = errors.New("ports override references unknown service port name")
+	// ErrDuplicateServicePort is returned when the merged port list contains a
+	// duplicate (Port, Protocol) pair.
+	ErrDuplicateServicePort = errors.New("duplicate service port after applying ports override")
+	// ErrEndpointPortUnknown is returned when no EndpointURL is given and the
+	// Service's endpoint port is ambiguous (a multi-port Service with no port
+	// named like the Service object).
+	ErrEndpointPortUnknown = errors.New("cannot determine service endpoint port")
+	// ErrEndpointURLPortRange is returned when an EndpointURL's explicit port is
+	// outside 1-65535.
+	ErrEndpointURLPortRange = errors.New("endpoint URL port out of range 1-65535")
+	// ErrEndpointURLNoHost is returned when an EndpointURL has no host component.
+	ErrEndpointURLNoHost = errors.New("endpoint URL has no host")
+	// ErrEndpointURLIP is returned when an EndpointURL host is an IP address.
+	ErrEndpointURLIP = errors.New("endpoint URL host is an IP address; expected a hostname")
+	// ErrDefaultNameIP is returned when the default virtual-host name is an IP address.
+	ErrDefaultNameIP = errors.New("default name is an IP address; expected a hostname")
 )
 
 // NewService returns an initialized Service.
@@ -67,7 +94,17 @@ func NewService(
 				return svc, fmt.Errorf("error marshalling Service Spec: %w", err)
 			}
 
-			patch, err := json.Marshal(override.Spec)
+			// Ports are handled separately (merged by name below) instead of via
+			// the strategic merge patch: ServicePort's strategic merge key is
+			// "port", which makes it impossible to change a port's Port value -
+			// the patch would append a new entry rather than update the existing
+			// one. Strip Ports from the patch so the strategic merge only touches
+			// the other fields.
+			specWithoutPorts := *override.Spec
+			overridePorts := specWithoutPorts.Ports
+			specWithoutPorts.Ports = nil
+
+			patch, err := json.Marshal(&specWithoutPorts)
 			if err != nil {
 				return svc, fmt.Errorf("error marshalling Service Spec override: %w", err)
 			}
@@ -82,11 +119,89 @@ func NewService(
 			if err != nil {
 				return svc, fmt.Errorf("error unmarshalling patched Service Spec: %w", err)
 			}
+
+			patchedSpec.Ports, err = mergeServicePortsByName(patchedSpec.Ports, overridePorts)
+			if err != nil {
+				return svc, fmt.Errorf("error applying Service ports override: %w", err)
+			}
 			svc.service.Spec = patchedSpec
 		}
 	}
 
 	return svc, nil
+}
+
+// mergeServicePortsByName applies Port overrides to base ports, matched by Name.
+// Each override changes only the Port of the base port with the same Name; every
+// other field is preserved. An override whose Name does not match any base port
+// is an error. The merged result is validated so that invalid combinations
+// surface here rather than as a hard-to-trace API server rejection at
+// create/update time.
+func mergeServicePortsByName(base []corev1.ServicePort, overrides []OverrideServicePort) ([]corev1.ServicePort, error) {
+	if len(overrides) == 0 {
+		return base, nil
+	}
+
+	merged := make([]corev1.ServicePort, len(base))
+	copy(merged, base)
+
+	for _, ov := range overrides {
+		idx := -1
+		for i := range merged {
+			if merged[i].Name == ov.Name {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return nil, fmt.Errorf("%w: %q", ErrUnknownServicePort, ov.Name)
+		}
+		merged[idx] = overrideServicePort(merged[idx], ov)
+	}
+
+	if err := validateServicePorts(merged); err != nil {
+		return nil, err
+	}
+
+	return merged, nil
+}
+
+// validateServicePorts checks that a merged port list is valid for a Service: no
+// two ports may share the same (Port, Protocol) pair, which the API server would
+// otherwise reject at create/update time. An empty Protocol is treated as TCP,
+// matching Kubernetes defaulting.
+func validateServicePorts(ports []corev1.ServicePort) error {
+	type portKey struct {
+		port     int32
+		protocol corev1.Protocol
+	}
+	seen := make(map[portKey]struct{}, len(ports))
+	for _, p := range ports {
+		proto := p.Protocol
+		if proto == "" {
+			proto = corev1.ProtocolTCP
+		}
+		key := portKey{port: p.Port, protocol: proto}
+		if _, ok := seen[key]; ok {
+			return fmt.Errorf("%w: %d/%s", ErrDuplicateServicePort, p.Port, proto)
+		}
+		seen[key] = struct{}{}
+	}
+	return nil
+}
+
+// overrideServicePort returns base with its Port replaced by the override Port.
+// When base relies on Kubernetes defaulting TargetPort to Port (TargetPort
+// unset) and the Port changes, TargetPort is pinned to the original base Port so
+// that changing the exposed port does not silently move backend routing to the
+// new Port.
+func overrideServicePort(base corev1.ServicePort, ov OverrideServicePort) corev1.ServicePort {
+	out := base
+	if ov.Port != out.Port && out.TargetPort == (intstr.IntOrString{}) {
+		out.TargetPort = intstr.FromInt32(out.Port)
+	}
+	out.Port = ov.Port
+	return out
 }
 
 // GetClusterIPs - returns the cluster IPs of the created service
@@ -109,10 +224,18 @@ func (s *Service) GetServiceHostname() string {
 	return s.serviceHostname
 }
 
-// GetServiceHostnamePort - returns the service hostname with port if service port
-// is not nil, otherwise returns GetServiceHostname()
+// GetServiceHostnamePort - returns the service hostname with port if the
+// Service's endpoint port can be determined, otherwise returns
+// GetServiceHostname(). The endpoint port is the port named like the Service
+// object; failing that, the Service's only port, so a port name that differs
+// from the object name (e.g. an object named "placement-internal" with a port
+// named "internal") still resolves. A multi-port Service with no port named
+// like the object has no unambiguous endpoint port and gets none.
 func (s *Service) GetServiceHostnamePort() (string, string) {
 	servicePort := GetServicesPortDetails(s.service, s.service.Name)
+	if servicePort == nil && len(s.service.Spec.Ports) == 1 {
+		servicePort = &s.service.Spec.Ports[0]
+	}
 	if servicePort != nil {
 		return s.GetServiceHostname(),
 			strconv.FormatInt(int64(servicePort.Port), 10)
@@ -145,6 +268,18 @@ func (s *Service) GetServiceType() corev1.ServiceType {
 // AddAnnotation - Adds annotation and merges it with the current set
 func (s *Service) AddAnnotation(anno map[string]string) {
 	s.service.Annotations = util.MergeStringMaps(s.service.Annotations, anno)
+	for key := range anno {
+		delete(s.annotationsToRemove, key)
+	}
+}
+
+// RemoveAnnotation removes a managed annotation from the desired and existing Service.
+func (s *Service) RemoveAnnotation(key string) {
+	delete(s.service.Annotations, key)
+	if s.annotationsToRemove == nil {
+		s.annotationsToRemove = make(map[string]struct{})
+	}
+	s.annotationsToRemove[key] = struct{}{}
 }
 
 // AddAnnotation - Adds annotation and merges it with the current set
@@ -184,18 +319,25 @@ func (s *OverrideSpec) AddLabel(label map[string]string) {
 func (s *Service) GetAPIEndpoint(endpointURL *string, protocol *Protocol, path string) (string, error) {
 	var apiEndpoint *url.URL
 	var err error
-	if endpointURL != nil {
+	if endpointURL != nil && *endpointURL != "" {
 		apiEndpoint, err = url.Parse(*endpointURL)
 		if err != nil {
 			return "", err
 		}
 	} else {
 		hostname, port := s.GetServiceHostnamePort()
+		// A Service without ports (e.g. ExternalName) has no port to
+		// advertise: use the protocol's default port. Only a multi-port
+		// Service with no matching port is ambiguous.
+		if port == "" && len(s.service.Spec.Ports) > 1 {
+			return "", fmt.Errorf("service %q: %w", s.service.Name, ErrEndpointPortUnknown)
+		}
 
 		var endptURL string
-		if protocol != nil &&
-			((*protocol == ProtocolHTTP && port == "80") ||
-				(*protocol == ProtocolHTTPS && port == "443")) {
+		if port == "" ||
+			(protocol != nil &&
+				((*protocol == ProtocolHTTP && port == "80") ||
+					(*protocol == ProtocolHTTPS && port == "443"))) {
 			endptURL = fmt.Sprintf("%s%s", EndptProtocol(protocol), hostname)
 		} else {
 			endptURL = fmt.Sprintf("%s%s:%s", EndptProtocol(protocol), hostname, port)
@@ -210,6 +352,109 @@ func (s *Service) GetAPIEndpoint(endpointURL *string, protocol *Protocol, path s
 	}
 
 	return apiEndpoint.String() + path, nil
+}
+
+// GetVHostServerName returns the httpd virtual-host ServerName and any
+// ServerAliases for an endpoint. The in-cluster FQDN of defaultName
+// (defaultName + "." + clusterdns.GetDNSClusterDomain()) is always included
+// in the aliases, since it is also always present as a cert SAN and must
+// resolve for SNI/CNAME purposes. When the override carries an EndpointURL,
+// and the Service is of type LoadBalancer, its host becomes the ServerName and defaultName plus the FQDN are returned
+// as aliases, together with extraAliases; when EndpointURL is unset,
+// defaultName is the ServerName and the FQDN plus extraAliases are returned
+// as aliases. In both cases the result is de-duplicated and any alias equal
+// to the ServerName is dropped.
+func GetVHostServerName(
+	override RoutedOverrideSpec,
+	defaultName string,
+	extraAliases ...string,
+) (string, []string, error) {
+	if _, err := netip.ParseAddr(strings.TrimSuffix(defaultName, ".")); err == nil {
+		return "", nil, fmt.Errorf("default name %q: %w", defaultName, ErrDefaultNameIP)
+	}
+
+	fqdn := defaultName + "." + clusterdns.GetDNSClusterDomain()
+
+	serverName := defaultName
+	var candidates []string
+	if override.EndpointURL != nil && *override.EndpointURL != "" {
+		u, err := url.Parse(*override.EndpointURL)
+		if err != nil {
+			return "", nil, err
+		}
+		host := u.Hostname()
+		if host == "" {
+			return "", nil, fmt.Errorf("endpointURL %q: %w", *override.EndpointURL, ErrEndpointURLNoHost)
+		}
+		if _, err := netip.ParseAddr(strings.TrimSuffix(host, ".")); err == nil {
+			return "", nil, fmt.Errorf("endpointURL %q: %w", *override.EndpointURL, ErrEndpointURLIP)
+		}
+		// Only a LoadBalancer is reached directly with the endpointURL host as
+		// SNI. Behind a Route the router sends no SNI, so naming the public
+		// vhost after the route host makes httpd reject requests with 421
+		// (AH02032) instead of serving the default vhost.
+		if override.Spec != nil && override.Spec.Type == corev1.ServiceTypeLoadBalancer {
+			serverName = host
+			candidates = append(candidates, defaultName, fqdn)
+		} else {
+			candidates = append(candidates, fqdn)
+		}
+	} else {
+		candidates = append(candidates, fqdn)
+	}
+	candidates = append(candidates, extraAliases...)
+
+	var aliases []string
+	seen := map[string]struct{}{serverName: {}}
+	for _, alias := range candidates {
+		if _, ok := seen[alias]; ok {
+			continue
+		}
+		seen[alias] = struct{}{}
+		aliases = append(aliases, alias)
+	}
+
+	return serverName, aliases, nil
+}
+
+// GetEndpointURLPort returns the port implied by endpointURL: its explicit
+// :port if present, else the scheme's standard port (443 for https, 80 for
+// http) - so a bare "https://host" endpointURL is enough on its own, with no
+// separate ports[] override needed. Returns (port, true, nil) when a port
+// could be determined either way; (0, false, nil) when endpointURL is nil,
+// empty, or uses a scheme with no implied port; and (0, false, err) when
+// endpointURL is set but unparseable or its explicit port is outside 1-65535.
+func GetEndpointURLPort(endpointURL *string) (int32, bool, error) {
+	if endpointURL == nil || *endpointURL == "" {
+		return 0, false, nil
+	}
+
+	u, err := url.Parse(*endpointURL)
+	if err != nil {
+		return 0, false, err
+	}
+
+	portStr := u.Port()
+	if portStr == "" {
+		switch Protocol(u.Scheme) {
+		case ProtocolHTTPS:
+			return 443, true, nil
+		case ProtocolHTTP:
+			return 80, true, nil
+		default:
+			return 0, false, nil
+		}
+	}
+
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil {
+		return 0, false, fmt.Errorf("%w: %q", ErrEndpointURLPortRange, portStr)
+	}
+	if port == 0 {
+		return 0, false, fmt.Errorf("%w: %q", ErrEndpointURLPortRange, portStr)
+	}
+
+	return int32(port), true, nil
 }
 
 // ToOverrideServiceSpec - convert corev1.ServiceSpec to OverrideServiceSpec
@@ -227,6 +472,11 @@ func (s *Service) ToOverrideServiceSpec() (*OverrideServiceSpec, error) {
 		if err != nil {
 			return nil, fmt.Errorf("error unmarshalling service OverrideSpec: %w", err)
 		}
+
+		// Ports are an override-only input (merged by name in NewService) and are
+		// not reflected back when converting a live Service spec, to preserve the
+		// existing behaviour of callers that round-trip through this method.
+		overrideServiceSpec.Ports = nil
 	}
 
 	return overrideServiceSpec, nil
@@ -310,6 +560,9 @@ func (s *Service) CreateOrPatch(
 	op, err := controllerutil.CreateOrPatch(ctx, h.GetClient(), service, func() error {
 		service.Labels = util.MergeStringMaps(s.service.Labels, service.Labels)
 		service.Annotations = util.MergeStringMaps(s.service.Annotations, service.Annotations)
+		for key := range s.annotationsToRemove {
+			delete(service.Annotations, key)
+		}
 		service.Spec = s.service.Spec
 
 		err := controllerutil.SetControllerReference(h.GetBeforeObject(), service, h.GetScheme())

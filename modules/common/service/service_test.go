@@ -19,14 +19,22 @@ limitations under the License.
 package service
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
 	. "github.com/onsi/gomega" // nolint:revive
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	"github.com/openstack-k8s-operators/lib-common/modules/common/helper"
 )
 
 var (
@@ -84,6 +92,30 @@ var (
 			TargetPort:  intstr.FromInt(0),
 			NodePort:    0,
 		},
+	}
+	// portNameMismatch has a port Name that does not match the Service
+	// object's Name ("foo") — GetServiceHostnamePort must still find it.
+	portNameMismatch = []corev1.ServicePort{
+		{
+			Name:        "internal",
+			Protocol:    corev1.ProtocolTCP,
+			AppProtocol: nil,
+			Port:        int32(8778),
+			TargetPort:  intstr.FromInt(0),
+			NodePort:    0,
+		},
+	}
+	// multiPortNamed has the endpoint port (named like the Service object,
+	// "foo") second in the list.
+	multiPortNamed = []corev1.ServicePort{
+		{Name: "metrics", Protocol: corev1.ProtocolTCP, Port: int32(9090), TargetPort: intstr.FromInt(0)},
+		{Name: "foo", Protocol: corev1.ProtocolTCP, Port: int32(8080), TargetPort: intstr.FromInt(0)},
+	}
+	// multiPortUnnamed has no port named like the Service object, so the
+	// endpoint port is ambiguous.
+	multiPortUnnamed = []corev1.ServicePort{
+		{Name: "metrics", Protocol: corev1.ProtocolTCP, Port: int32(9090), TargetPort: intstr.FromInt(0)},
+		{Name: "internal", Protocol: corev1.ProtocolTCP, Port: int32(8080), TargetPort: intstr.FromInt(0)},
 	}
 	timeout  = time.Duration(5) * time.Second
 	override = OverrideSpec{
@@ -303,6 +335,42 @@ func TestNewService(t *testing.T) {
 			wantOverrideServiceSpec: overrideServiceSpecClusterIP,
 		},
 		{
+			name:     "ClusterIP service with port Name different from object Name",
+			service:  getServiceWithPort(svcClusterIP, portNameMismatch),
+			override: OverrideSpec{},
+			want: Service{
+				service:         getServiceWithPort(svcClusterIP, portNameMismatch),
+				timeout:         timeout,
+				serviceHostname: "foo.namespace.svc",
+			},
+			wantPort:                "8778",
+			wantOverrideServiceSpec: overrideServiceSpecClusterIP,
+		},
+		{
+			name:     "ClusterIP multi-port service picks the port named like the object",
+			service:  getServiceWithPort(svcClusterIP, multiPortNamed),
+			override: OverrideSpec{},
+			want: Service{
+				service:         getServiceWithPort(svcClusterIP, multiPortNamed),
+				timeout:         timeout,
+				serviceHostname: "foo.namespace.svc",
+			},
+			wantPort:                "8080",
+			wantOverrideServiceSpec: overrideServiceSpecClusterIP,
+		},
+		{
+			name:     "ClusterIP multi-port service with no port named like the object has no endpoint port",
+			service:  getServiceWithPort(svcClusterIP, multiPortUnnamed),
+			override: OverrideSpec{},
+			want: Service{
+				service:         getServiceWithPort(svcClusterIP, multiPortUnnamed),
+				timeout:         timeout,
+				serviceHostname: "foo.namespace.svc",
+			},
+			wantPort:                "",
+			wantOverrideServiceSpec: overrideServiceSpecClusterIP,
+		},
+		{
 			name:     "HTTP ClusterIP service override service Type to LoadBalancer",
 			service:  getServiceWithPort(svcClusterIP, portHTTP),
 			override: override,
@@ -360,6 +428,7 @@ func TestGetAPIEndpoint(t *testing.T) {
 		port        string
 		path        string
 		want        string
+		wantErr     error
 	}{
 		{
 			name:        "HTTP ClusterIP service default port 80, no override",
@@ -368,6 +437,14 @@ func TestGetAPIEndpoint(t *testing.T) {
 			proto:       ProtocolHTTP,
 			path:        "",
 			want:        "http://foo.namespace.svc",
+		},
+		{
+			name:        "empty endpointURL uses service URL",
+			service:     getServiceWithPort(svcClusterIP, portCustom),
+			endpointURL: ptr.To(""),
+			proto:       ProtocolHTTP,
+			path:        "/path",
+			want:        "http://foo.namespace.svc:8080/path",
 		},
 		{
 			name:        "HTTP ClusterIP service non default 8080 port, no override",
@@ -425,6 +502,49 @@ func TestGetAPIEndpoint(t *testing.T) {
 			path:        "",
 			want:        "http://this.url",
 		},
+		{
+			name:        "Empty EndpointURL falls back to the Service's only port",
+			service:     getServiceWithPort(svcClusterIP, portNameMismatch),
+			endpointURL: ptr.To(""),
+			proto:       ProtocolHTTP,
+			path:        "/path",
+			want:        "http://foo.namespace.svc:8778/path",
+		},
+		{
+			name: "ExternalName service without ports keeps the hostname-only endpoint",
+			service: &corev1.Service{
+				ObjectMeta: svcClusterIP.ObjectMeta,
+				Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeExternalName, ExternalName: "ext.example.com"},
+			},
+			endpointURL: nil,
+			proto:       ProtocolHTTPS,
+			path:        "/path",
+			want:        "https://foo.namespace.svc/path",
+		},
+		{
+			name:        "Multi-port service with no port named like the object, no override",
+			service:     getServiceWithPort(svcClusterIP, multiPortUnnamed),
+			endpointURL: nil,
+			proto:       ProtocolHTTP,
+			path:        "/path",
+			wantErr:     ErrEndpointPortUnknown,
+		},
+		{
+			name:        "Multi-port service with no port named like the object, empty EndpointURL",
+			service:     getServiceWithPort(svcClusterIP, multiPortUnnamed),
+			endpointURL: ptr.To(""),
+			proto:       ProtocolHTTP,
+			path:        "/path",
+			wantErr:     ErrEndpointPortUnknown,
+		},
+		{
+			name:        "Multi-port service with no port named like the object, EndpointURL set",
+			service:     getServiceWithPort(svcClusterIP, multiPortUnnamed),
+			endpointURL: ptr.To("http://this.url"),
+			proto:       ProtocolHTTP,
+			path:        "/path",
+			want:        "http://this.url/path",
+		},
 	}
 
 	for _, tt := range tests {
@@ -434,8 +554,260 @@ func TestGetAPIEndpoint(t *testing.T) {
 			service, err := NewService(tt.service, timeout, nil)
 			g.Expect(err).ToNot(HaveOccurred())
 			url, err := service.GetAPIEndpoint(tt.endpointURL, ptr.To(tt.proto), tt.path)
+			if tt.wantErr != nil {
+				g.Expect(err).To(MatchError(tt.wantErr))
+				return
+			}
 			g.Expect(err).ToNot(HaveOccurred())
 			g.Expect(url).To(Equal(tt.want))
+		})
+	}
+}
+
+func TestGetVHostServerName(t *testing.T) {
+	tests := []struct {
+		name                 string
+		endpointURL          *string
+		defaultName          string
+		extraAliases         []string
+		wantServer           string
+		wantAliases          []string
+		route                bool
+		wantErr              bool
+		wantIPErr            bool
+		wantDefaultNameIPErr bool
+	}{
+		{
+			name:        "no endpointURL uses default name, FQDN alias",
+			endpointURL: nil,
+			defaultName: "placement-public.openstack.svc",
+			wantServer:  "placement-public.openstack.svc",
+			wantAliases: []string{"placement-public.openstack.svc.cluster.local"},
+		},
+		{
+			name:         "no endpointURL includes FQDN and extraAliases",
+			endpointURL:  nil,
+			defaultName:  "placement-public.openstack.svc",
+			extraAliases: []string{"placement.extra.example"},
+			wantServer:   "placement-public.openstack.svc",
+			wantAliases:  []string{"placement-public.openstack.svc.cluster.local", "placement.extra.example"},
+		},
+		{
+			name:                 "IP default name without endpointURL returns error",
+			endpointURL:          nil,
+			defaultName:          "192.0.2.1",
+			wantErr:              true,
+			wantDefaultNameIPErr: true,
+		},
+		{
+			name:                 "IP default name with DNS endpointURL returns error",
+			endpointURL:          ptr.To("https://placement.foo.bar:8778"),
+			defaultName:          "192.0.2.1",
+			wantErr:              true,
+			wantDefaultNameIPErr: true,
+		},
+		{
+			name:        "endpointURL host becomes ServerName, default and FQDN become aliases",
+			endpointURL: ptr.To("https://placement.foo.bar:8778"),
+			defaultName: "placement-public.openstack.svc",
+			wantServer:  "placement.foo.bar",
+			wantAliases: []string{"placement-public.openstack.svc", "placement-public.openstack.svc.cluster.local"},
+		},
+		{
+			name:        "endpointURL on a non-LoadBalancer (Route) keeps default ServerName",
+			endpointURL: ptr.To("https://placement.foo.bar:8778"),
+			defaultName: "placement-public.openstack.svc",
+			route:       true,
+			wantServer:  "placement-public.openstack.svc",
+			wantAliases: []string{"placement-public.openstack.svc.cluster.local"},
+		},
+		{
+			name:         "extraAliases are appended and deduplicated against ServerName",
+			endpointURL:  ptr.To("https://placement.foo.bar:8778"),
+			defaultName:  "placement-public.openstack.svc",
+			extraAliases: []string{"placement-public.openstack.svc.cluster.local", "placement.foo.bar"},
+			wantServer:   "placement.foo.bar",
+			wantAliases:  []string{"placement-public.openstack.svc", "placement-public.openstack.svc.cluster.local"},
+		},
+		{
+			name:        "endpointURL host same as default name yields no duplicate alias, FQDN still present",
+			endpointURL: ptr.To("https://placement-public.openstack.svc:8778"),
+			defaultName: "placement-public.openstack.svc",
+			wantServer:  "placement-public.openstack.svc",
+			wantAliases: []string{"placement-public.openstack.svc.cluster.local"},
+		},
+		{
+			name:        "endpointURL host same as FQDN yields no duplicate alias, short name still present",
+			endpointURL: ptr.To("https://placement-public.openstack.svc.cluster.local:8778"),
+			defaultName: "placement-public.openstack.svc",
+			wantServer:  "placement-public.openstack.svc.cluster.local",
+			wantAliases: []string{"placement-public.openstack.svc"},
+		},
+		{
+			name:        "malformed endpointURL returns error",
+			endpointURL: ptr.To("http://foo bar.com:8778"),
+			defaultName: "placement-public.openstack.svc",
+			wantErr:     true,
+		},
+		{
+			name:        "endpointURL with no host returns error",
+			endpointURL: ptr.To("/just/a/path"),
+			defaultName: "placement-public.openstack.svc",
+			wantErr:     true,
+		},
+		{
+			name:        "IPv4 endpointURL host returns error",
+			endpointURL: ptr.To("https://192.0.2.1:8778"),
+			defaultName: "placement-public.openstack.svc",
+			wantErr:     true,
+			wantIPErr:   true,
+		},
+		{
+			name:        "IPv4 endpointURL host with trailing root dot returns error",
+			endpointURL: ptr.To("https://127.0.0.1.:8778"),
+			defaultName: "placement-public.openstack.svc",
+			wantErr:     true,
+			wantIPErr:   true,
+		},
+		{
+			name:        "IPv6 endpointURL host returns error",
+			endpointURL: ptr.To("https://[2001:db8::1]:8778"),
+			defaultName: "placement-public.openstack.svc",
+			wantErr:     true,
+			wantIPErr:   true,
+		},
+		{
+			name:        "zone-scoped IPv6 endpointURL host returns error",
+			endpointURL: ptr.To("https://[fe80::1%25eth0]:8778"),
+			defaultName: "placement-public.openstack.svc",
+			wantErr:     true,
+			wantIPErr:   true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+
+			override := RoutedOverrideSpec{EndpointURL: tt.endpointURL}
+			if !tt.route {
+				override.OverrideSpec = OverrideSpec{Spec: &OverrideServiceSpec{Type: corev1.ServiceTypeLoadBalancer}}
+			}
+			serverName, aliases, err := GetVHostServerName(override, tt.defaultName, tt.extraAliases...)
+
+			if tt.wantErr {
+				g.Expect(err).To(HaveOccurred())
+				if tt.wantIPErr {
+					g.Expect(errors.Is(err, ErrEndpointURLIP)).To(BeTrue())
+				}
+				if tt.wantDefaultNameIPErr {
+					g.Expect(errors.Is(err, ErrDefaultNameIP)).To(BeTrue())
+				}
+				return
+			}
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(serverName).To(Equal(tt.wantServer))
+			g.Expect(aliases).To(Equal(tt.wantAliases))
+		})
+	}
+}
+
+func TestGetEndpointURLPort(t *testing.T) {
+	tests := []struct {
+		name        string
+		endpointURL *string
+		wantPort    int32
+		wantOK      bool
+		wantErr     bool
+		wantRange   bool
+	}{
+		{
+			name:        "nil endpointURL",
+			endpointURL: nil,
+			wantPort:    0,
+			wantOK:      false,
+		},
+		{
+			name:        "empty endpointURL",
+			endpointURL: ptr.To(""),
+			wantPort:    0,
+			wantOK:      false,
+		},
+		{
+			name:        "endpointURL with explicit port",
+			endpointURL: ptr.To("https://keystone.foo.bar:13000"),
+			wantPort:    13000,
+			wantOK:      true,
+		},
+		{
+			name:        "https endpointURL without a port defaults to 443",
+			endpointURL: ptr.To("https://keystone.foo.bar"),
+			wantPort:    443,
+			wantOK:      true,
+		},
+		{
+			name:        "http endpointURL without a port defaults to 80",
+			endpointURL: ptr.To("http://keystone.foo.bar"),
+			wantPort:    80,
+			wantOK:      true,
+		},
+		{
+			name:        "uppercase scheme still implies the default port",
+			endpointURL: ptr.To("HTTPS://keystone.foo.bar"),
+			wantPort:    443,
+			wantOK:      true,
+		},
+		{
+			name:        "endpointURL with an unrecognized scheme has no implied port",
+			endpointURL: ptr.To("ftp://keystone.foo.bar"),
+			wantPort:    0,
+			wantOK:      false,
+		},
+		{
+			name:        "malformed endpointURL returns error",
+			endpointURL: ptr.To("http://foo bar.com:13000"),
+			wantErr:     true,
+		},
+		{
+			name:        "endpointURL with the highest valid port",
+			endpointURL: ptr.To("https://foo.bar:65535"),
+			wantPort:    65535,
+			wantOK:      true,
+		},
+		{
+			name:        "endpointURL port above 65535 returns error",
+			endpointURL: ptr.To("https://foo.bar:65536"),
+			wantErr:     true,
+			wantRange:   true,
+		},
+		{
+			name:        "oversized endpointURL port returns error",
+			endpointURL: ptr.To("https://foo.bar:999999999999"),
+			wantErr:     true,
+			wantRange:   true,
+		},
+		{
+			name:        "endpointURL port 0 returns error",
+			endpointURL: ptr.To("https://foo.bar:0"),
+			wantErr:     true,
+			wantRange:   true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+
+			port, ok, err := GetEndpointURLPort(tt.endpointURL)
+
+			if tt.wantErr {
+				g.Expect(err).To(HaveOccurred())
+				g.Expect(errors.Is(err, ErrEndpointURLPortRange)).To(Equal(tt.wantRange))
+				return
+			}
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(ok).To(Equal(tt.wantOK))
+			g.Expect(port).To(Equal(tt.wantPort))
 		})
 	}
 }
@@ -632,4 +1004,168 @@ func TestRoutedOverrideSpecAddAnnotation(t *testing.T) {
 			g.Expect(tt.override.Annotations).To(Equal(tt.want.Annotations))
 		})
 	}
+}
+
+func TestNewServicePortsOverride(t *testing.T) {
+	basePorts := []corev1.ServicePort{
+		{Name: "amqp", Protocol: corev1.ProtocolTCP, Port: 5672, TargetPort: intstr.FromInt(5672)},
+		{Name: "amqps", Protocol: corev1.ProtocolTCP, Port: 5671, TargetPort: intstr.FromInt(5671)},
+	}
+
+	tests := []struct {
+		name     string
+		override *OverrideSpec
+		want     []corev1.ServicePort
+	}{
+		{
+			name:     "no port override keeps base ports",
+			override: &OverrideSpec{Spec: &OverrideServiceSpec{Type: corev1.ServiceTypeLoadBalancer}},
+			want:     basePorts,
+		},
+		{
+			name: "change matching port keeps other fields and other ports",
+			override: &OverrideSpec{Spec: &OverrideServiceSpec{
+				Ports: []OverrideServicePort{{Name: "amqp", Port: 5673}},
+			}},
+			// amqp Port changes to 5673, TargetPort/Protocol are preserved from
+			// base; amqps is untouched.
+			want: []corev1.ServicePort{
+				{Name: "amqp", Protocol: corev1.ProtocolTCP, Port: 5673, TargetPort: intstr.FromInt(5672)},
+				{Name: "amqps", Protocol: corev1.ProtocolTCP, Port: 5671, TargetPort: intstr.FromInt(5671)},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+
+			base := svcClusterIP.DeepCopy()
+			base.Spec.Ports = append([]corev1.ServicePort{}, basePorts...)
+
+			svc, err := NewService(base, timeout, tt.override)
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(svc.GetSpec().Ports).To(Equal(tt.want))
+		})
+	}
+}
+
+// TestNewServicePortsOverrideTargetPort verifies that overriding only the Port
+// of a base port that omits TargetPort preserves backend routing: TargetPort is
+// pinned to the original base Port instead of following the new Port via
+// Kubernetes' TargetPort=Port defaulting.
+func TestNewServicePortsOverrideTargetPort(t *testing.T) {
+	g := NewWithT(t)
+
+	base := svcClusterIP.DeepCopy()
+	// single port, no TargetPort set -> would default to Port (80)
+	base.Spec.Ports = []corev1.ServicePort{
+		{Name: "foo", Protocol: corev1.ProtocolTCP, Port: 80},
+	}
+
+	override := &OverrideSpec{Spec: &OverrideServiceSpec{
+		Ports: []OverrideServicePort{{Name: "foo", Port: 8080}},
+	}}
+
+	svc, err := NewService(base, timeout, override)
+	g.Expect(err).ToNot(HaveOccurred())
+	// Port changes to 8080 but backend routing stays at the original 80.
+	g.Expect(svc.GetSpec().Ports).To(Equal([]corev1.ServicePort{
+		{Name: "foo", Protocol: corev1.ProtocolTCP, Port: 8080, TargetPort: intstr.FromInt32(80)},
+	}))
+}
+
+func TestNewServicePortsOverrideInvalid(t *testing.T) {
+	basePorts := []corev1.ServicePort{
+		{Name: "amqp", Protocol: corev1.ProtocolTCP, Port: 5672, TargetPort: intstr.FromInt(5672)},
+		{Name: "amqps", Protocol: corev1.ProtocolTCP, Port: 5671, TargetPort: intstr.FromInt(5671)},
+	}
+
+	tests := []struct {
+		name     string
+		override *OverrideSpec
+		errMatch string
+	}{
+		{
+			name: "changing a port to collide with another is rejected",
+			override: &OverrideSpec{Spec: &OverrideServiceSpec{
+				Ports: []OverrideServicePort{{Name: "amqp", Port: 5671}},
+			}},
+			errMatch: "duplicate service port after applying ports override: 5671/TCP",
+		},
+		{
+			name: "override referencing an unknown port name is rejected",
+			override: &OverrideSpec{Spec: &OverrideServiceSpec{
+				Ports: []OverrideServicePort{{Name: "does-not-exist", Port: 9999}},
+			}},
+			errMatch: `ports override references unknown service port name: "does-not-exist"`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+
+			base := svcClusterIP.DeepCopy()
+			base.Spec.Ports = append([]corev1.ServicePort{}, basePorts...)
+
+			_, err := NewService(base, timeout, tt.override)
+			g.Expect(err).To(HaveOccurred())
+			g.Expect(err.Error()).To(ContainSubstring(tt.errMatch))
+		})
+	}
+}
+
+func TestRemoveServiceAnnotation(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	owner := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "owner", Namespace: "namespace", UID: "owner-uid"}}
+	current := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "foo", Namespace: "namespace",
+			Annotations: map[string]string{"managed": "old", "other": "preserved"},
+		},
+		Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeClusterIP},
+	}
+	client := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(current).Build()
+	h, err := helper.NewHelper(owner, client, nil, scheme.Scheme, ctrl.Log)
+	g.Expect(err).NotTo(HaveOccurred())
+	svc, err := NewService(&corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "namespace"},
+		Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeClusterIP},
+	}, 0, nil)
+	g.Expect(err).NotTo(HaveOccurred())
+	svc.RemoveAnnotation("managed")
+	_, err = svc.CreateOrPatch(ctx, h)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(client.Get(ctx, types.NamespacedName{Name: "foo", Namespace: "namespace"}, current)).To(Succeed())
+	g.Expect(current.Annotations).NotTo(HaveKey("managed"))
+	g.Expect(current.Annotations).To(HaveKeyWithValue("other", "preserved"))
+}
+
+func TestRemoveThenAddServiceAnnotation(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	owner := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "owner", Namespace: "namespace", UID: "owner-uid"}}
+	current := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "foo", Namespace: "namespace",
+			Annotations: map[string]string{"managed": "old"},
+		},
+		Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeClusterIP},
+	}
+	client := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(current).Build()
+	h, err := helper.NewHelper(owner, client, nil, scheme.Scheme, ctrl.Log)
+	g.Expect(err).NotTo(HaveOccurred())
+	svc, err := NewService(&corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "namespace"},
+		Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeClusterIP},
+	}, 0, nil)
+	g.Expect(err).NotTo(HaveOccurred())
+	svc.RemoveAnnotation("managed")
+	svc.AddAnnotation(map[string]string{"managed": "new"})
+	_, err = svc.CreateOrPatch(ctx, h)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(client.Get(ctx, types.NamespacedName{Name: "foo", Namespace: "namespace"}, current)).To(Succeed())
+	g.Expect(current.Annotations).To(HaveKeyWithValue("managed", "new"))
 }
