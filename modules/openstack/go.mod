@@ -1,6 +1,6 @@
 module github.com/openstack-k8s-operators/lib-common/modules/openstack
 
-go 1.26.3
+go 1.26.7
 
 require (
 	github.com/go-logr/logr v1.4.4
@@ -35,6 +35,7 @@ require (
 	github.com/prometheus/client_model v0.6.1 // indirect
 	github.com/prometheus/common v0.62.0 // indirect
 	github.com/prometheus/procfs v0.15.1 // indirect
+	github.com/rogpeppe/go-internal v1.16.0 // indirect
 	github.com/spf13/pflag v1.0.5 // indirect
 	github.com/x448/float16 v0.8.4 // indirect
 	golang.org/x/net v0.63.0 // indirect
