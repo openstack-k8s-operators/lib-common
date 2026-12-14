@@ -5,7 +5,7 @@ go 1.26.10
 require (
 	github.com/go-logr/logr v1.4.4
 	github.com/onsi/gomega v1.45.0
-	golang.org/x/mod v0.42.0
+	golang.org/x/mod v0.43.0
 )
 
 require (
