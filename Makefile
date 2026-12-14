@@ -148,13 +148,15 @@ golangci: get-ci-tools ## Run golangci-lint test via ci-tools script against cod
 
 .PHONY: govulncheck
 govulncheck: $(GOVULNCHECK) ## Check all Go modules for known dependency vulnerabilities.
+	@status=0; \
 	for mod in $(shell find modules/ -maxdepth 1 -mindepth 1 -type d); do \
 		pushd ./$$mod ; \
-		GOWORK=off $(GOVULNCHECK) -format json ./... > $(LOCALBIN)/govulncheck.json || exit 1 ; \
-		found=$$(jq -rs --arg ignore "$$(sed 's/\#.*//' $(abspath $(GOVULNCHECK_IGNORE)) | tr -s ' \n' ' ')" '[.[] | select(.finding.trace[0].function != null) | .finding.osv | select(. as $$id | ($$ignore | split(" ") | index($$id)) | not)] | unique | .[]' $(LOCALBIN)/govulncheck.json) || exit 1 ; \
-		if [ -n "$$found" ]; then echo "Vulnerabilities found: $$found"; exit 1 ; fi ; \
+		GOWORK=off $(GOVULNCHECK) -format json ./... > $(LOCALBIN)/govulncheck.json || { status=1; popd; continue; }; \
+		found=$$(jq -rs --arg ignore "$$(sed 's/\#.*//' $(abspath $(GOVULNCHECK_IGNORE)) | tr -s ' \n' ' ')" '[.[] | select(.finding.trace[0].function != null) | .finding.osv | select(. as $$id | ($$ignore | split(" ") | index($$id)) | not)] | unique | .[]' $(LOCALBIN)/govulncheck.json) || { status=1; popd; continue; }; \
+		if [ -n "$$found" ]; then echo "Vulnerabilities found in $$mod: $$found"; status=1; fi; \
 		popd ; \
-	done
+	done; \
+	exit $$status
 
 $(GOVULNCHECK): $(LOCALBIN)
 	GOBIN=$(LOCALBIN) go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
