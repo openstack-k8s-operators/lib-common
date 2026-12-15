@@ -44,7 +44,7 @@ func TestEnsureConfigMapsRequireExistingOwner(t *testing.T) {
 		Data:       map[string]string{"aliases.conf": "foreign"},
 	}
 	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm).Build()
-	h, err := helper.NewHelper(owner, client, kubernetesfake.NewSimpleClientset(), scheme, logr.Discard())
+	h, err := helper.NewHelper(owner, client, kubernetesfake.NewClientset(), scheme, logr.Discard())
 	if err != nil {
 		t.Fatal(err)
 	}
