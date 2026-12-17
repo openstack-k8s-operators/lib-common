@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/strategicpatch"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
@@ -563,7 +564,94 @@ func (s *Service) CreateOrPatch(
 		for key := range s.annotationsToRemove {
 			delete(service.Annotations, key)
 		}
-		service.Spec = s.service.Spec
+
+		// On creation the object is empty, so apply the complete
+		// desired spec: every field the caller requested (e.g.
+		// SessionAffinity, ExternalName, IPFamilyPolicy,
+		// InternalTrafficPolicy) must reach the API server, and
+		// fields left unset get their server defaults.
+		//
+		// On update the existing spec is kept as the base so that
+		// server-defaulted fields are preserved, avoiding unnecessary
+		// reconcile loops. Explicitly supplied desired values are
+		// applied on top. For fields with a fixed Kubernetes default,
+		// an omitted value is normalized to that default (mirroring
+		// the API server defaulting) so a removed override is cleared
+		// instead of retained, while reconciling a freshly defaulted
+		// Service still produces no diff. Fields with no server
+		// default (LoadBalancerClass, LoadBalancerSourceRanges) are
+		// copied unconditionally: unset in the desired spec is a
+		// meaningful value there. The exception is IPFamilyPolicy,
+		// whose default depends on the cluster's service CIDR
+		// configuration, so the live (server-defaulted) value is
+		// always preserved.
+		if service.CreationTimestamp.IsZero() {
+			service.Spec = *s.service.Spec.DeepCopy()
+		} else {
+			service.Spec.Selector = s.service.Spec.Selector
+			if s.service.Spec.Type != "" {
+				service.Spec.Type = s.service.Spec.Type
+			}
+			if s.service.Spec.ClusterIP != "" {
+				service.Spec.ClusterIP = s.service.Spec.ClusterIP
+			}
+			service.Spec.PublishNotReadyAddresses = s.service.Spec.PublishNotReadyAddresses
+			if s.service.Spec.ExternalName != "" {
+				service.Spec.ExternalName = s.service.Spec.ExternalName
+			}
+			if s.service.Spec.SessionAffinity != "" {
+				service.Spec.SessionAffinity = s.service.Spec.SessionAffinity
+			} else {
+				// the API server defaults sessionAffinity to None
+				// for every Service type
+				service.Spec.SessionAffinity = corev1.ServiceAffinityNone
+			}
+			if s.service.Spec.SessionAffinityConfig != nil {
+				service.Spec.SessionAffinityConfig = s.service.Spec.SessionAffinityConfig
+			}
+			if s.service.Spec.IPFamilyPolicy != nil {
+				service.Spec.IPFamilyPolicy = s.service.Spec.IPFamilyPolicy
+			}
+			if s.service.Spec.InternalTrafficPolicy != nil {
+				service.Spec.InternalTrafficPolicy = s.service.Spec.InternalTrafficPolicy
+			} else if service.Spec.Type != corev1.ServiceTypeExternalName {
+				// the API server defaults internalTrafficPolicy to
+				// Cluster for every type except ExternalName
+				service.Spec.InternalTrafficPolicy = ptr.To(corev1.ServiceInternalTrafficPolicyCluster)
+			}
+			if s.service.Spec.ExternalTrafficPolicy != "" {
+				service.Spec.ExternalTrafficPolicy = s.service.Spec.ExternalTrafficPolicy
+			} else if service.Spec.Type == corev1.ServiceTypeNodePort ||
+				service.Spec.Type == corev1.ServiceTypeLoadBalancer {
+				// the API server defaults externalTrafficPolicy to
+				// Cluster for NodePort and LoadBalancer only
+				service.Spec.ExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicyCluster
+			}
+			// no server default: unset means "no class" / "no
+			// restriction", so the desired spec controls these
+			// unconditionally and removed overrides are cleared
+			service.Spec.LoadBalancerClass = s.service.Spec.LoadBalancerClass
+			if len(s.service.Spec.LoadBalancerSourceRanges) == 0 {
+				// normalize empty to nil, matching how the API
+				// server serializes an absent list, so an empty
+				// desired list does not churn a nil live value
+				service.Spec.LoadBalancerSourceRanges = nil
+			} else {
+				service.Spec.LoadBalancerSourceRanges = s.service.Spec.LoadBalancerSourceRanges
+			}
+			if s.service.Spec.AllocateLoadBalancerNodePorts != nil {
+				service.Spec.AllocateLoadBalancerNodePorts = s.service.Spec.AllocateLoadBalancerNodePorts
+			} else if service.Spec.Type == corev1.ServiceTypeLoadBalancer {
+				// the API server defaults it to true for LoadBalancer
+				service.Spec.AllocateLoadBalancerNodePorts = ptr.To(true)
+			}
+
+			// Merge ports by name to preserve server-defaulted fields
+			// (e.g. TargetPort, Protocol) and avoid unnecessary
+			// reconcile loops. Falls back to full replacement if port
+			// sets don't match by name.
+			MergeServicePorts(&service.Spec.Ports, s.service.Spec.Ports)
+		}
 
 		err := controllerutil.SetControllerReference(h.GetBeforeObject(), service, h.GetScheme())
 		if err != nil {

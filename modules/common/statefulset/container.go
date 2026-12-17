@@ -17,6 +17,7 @@ limitations under the License.
 package statefulset
 
 import (
+	"github.com/openstack-k8s-operators/lib-common/modules/common/pod"
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -25,38 +26,14 @@ import (
 // server-defaulted fields (TerminationMessagePath, TerminationMessagePolicy,
 // ImagePullPolicy) from the existing container. All other fields come from the
 // desired spec, which ensures that new fields added in future Kubernetes
-// versions are not silently dropped.
+// versions are not silently dropped. The merged containers are emitted in the
+// desired order.
 //
 // When container counts differ or a desired container name is not found in
 // existing, the existing slice is replaced with the desired containers.
+//
+// Deprecated: Use pod.MergeContainersByName instead. This function is kept
+// for backward compatibility.
 func MergeContainersByName(existing *[]corev1.Container, desired []corev1.Container) {
-	if len(*existing) != len(desired) {
-		*existing = desired
-		return
-	}
-
-	existingByName := make(map[string]int, len(*existing))
-	for i := range *existing {
-		existingByName[(*existing)[i].Name] = i
-	}
-
-	for _, d := range desired {
-		idx, ok := existingByName[d.Name]
-		if !ok {
-			*existing = desired
-			return
-		}
-		// Preserve server-defaulted fields from the existing container
-		// only when the desired spec doesn't explicitly set them.
-		if d.ImagePullPolicy == "" {
-			d.ImagePullPolicy = (*existing)[idx].ImagePullPolicy
-		}
-		if d.TerminationMessagePath == "" {
-			d.TerminationMessagePath = (*existing)[idx].TerminationMessagePath
-		}
-		if d.TerminationMessagePolicy == "" {
-			d.TerminationMessagePolicy = (*existing)[idx].TerminationMessagePolicy
-		}
-		(*existing)[idx] = d
-	}
+	pod.MergeContainersByName(existing, desired)
 }

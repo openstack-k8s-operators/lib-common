@@ -1169,3 +1169,323 @@ func TestRemoveThenAddServiceAnnotation(t *testing.T) {
 	g.Expect(client.Get(ctx, types.NamespacedName{Name: "foo", Namespace: "namespace"}, current)).To(Succeed())
 	g.Expect(current.Annotations).To(HaveKeyWithValue("managed", "new"))
 }
+
+func TestServiceCreateOrPatchAppliesFullDesiredSpecOnCreate(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	owner := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "owner", Namespace: "namespace", UID: "owner-uid"}}
+	client := fake.NewClientBuilder().WithScheme(scheme.Scheme).Build()
+	h, err := helper.NewHelper(owner, client, nil, scheme.Scheme, ctrl.Log)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	// The desired spec requests fields that the API server would
+	// otherwise default: they must all reach the created object.
+	svc, err := NewService(&corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "external", Namespace: "namespace"},
+		Spec: corev1.ServiceSpec{
+			Type:                  corev1.ServiceTypeExternalName,
+			ExternalName:          "example.com",
+			SessionAffinity:       corev1.ServiceAffinityClientIP,
+			InternalTrafficPolicy: ptr.To(corev1.ServiceInternalTrafficPolicyLocal),
+		},
+	}, 0, nil)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	_, err = svc.CreateOrPatch(ctx, h)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	stored := &corev1.Service{}
+	g.Expect(client.Get(ctx, types.NamespacedName{Name: "external", Namespace: "namespace"}, stored)).To(Succeed())
+	g.Expect(stored.Spec.Type).To(Equal(corev1.ServiceTypeExternalName))
+	g.Expect(stored.Spec.ExternalName).To(Equal("example.com"))
+	g.Expect(stored.Spec.SessionAffinity).To(Equal(corev1.ServiceAffinityClientIP))
+	g.Expect(stored.Spec.InternalTrafficPolicy).To(Equal(ptr.To(corev1.ServiceInternalTrafficPolicyLocal)))
+}
+
+func TestServiceCreateOrPatchUpdateAppliesExplicitAndPreservesDefaults(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	owner := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "owner", Namespace: "namespace", UID: "owner-uid"}}
+
+	// The existing Service as the API server would have defaulted it.
+	// creationTimestamp is set explicitly: the fake client does not
+	// stamp it for seeded objects, and the real API server always does.
+	// LoadBalancer ingress status is seeded because CreateOrPatch
+	// reports an error while the LoadBalancer IP is still pending.
+	current := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "foo",
+			Namespace:         "namespace",
+			CreationTimestamp: metav1.Now(),
+		},
+		Spec: corev1.ServiceSpec{
+			Type:                          corev1.ServiceTypeLoadBalancer,
+			Selector:                      map[string]string{"app": "old"},
+			Ports:                         []corev1.ServicePort{{Name: "foo", Port: 80, Protocol: corev1.ProtocolTCP, TargetPort: intstr.FromInt(80)}},
+			SessionAffinity:               corev1.ServiceAffinityNone,
+			InternalTrafficPolicy:         ptr.To(corev1.ServiceInternalTrafficPolicyCluster),
+			IPFamilyPolicy:                ptr.To(corev1.IPFamilyPolicySingleStack),
+			ExternalTrafficPolicy:         corev1.ServiceExternalTrafficPolicyCluster,
+			AllocateLoadBalancerNodePorts: ptr.To(true),
+		},
+		Status: corev1.ServiceStatus{
+			LoadBalancer: corev1.LoadBalancerStatus{
+				Ingress: []corev1.LoadBalancerIngress{{IP: "192.0.2.10"}},
+			},
+		},
+	}
+	client := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(current).Build()
+	h, err := helper.NewHelper(owner, client, nil, scheme.Scheme, ctrl.Log)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	// The desired spec changes the selector and leaves the
+	// server-defaulted fields unset.
+	svc, err := NewService(&corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "namespace"},
+		Spec: corev1.ServiceSpec{
+			Type:     corev1.ServiceTypeLoadBalancer,
+			Selector: map[string]string{"app": "new"},
+			Ports:    []corev1.ServicePort{{Name: "foo", Port: 80}},
+		},
+	}, 0, nil)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	_, err = svc.CreateOrPatch(ctx, h)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	stored := &corev1.Service{}
+	g.Expect(client.Get(ctx, types.NamespacedName{Name: "foo", Namespace: "namespace"}, stored)).To(Succeed())
+	// Explicit desired value applied
+	g.Expect(stored.Spec.Selector).To(Equal(map[string]string{"app": "new"}))
+	// Server defaults preserved (normalized omitted values match them)
+	g.Expect(stored.Spec.SessionAffinity).To(Equal(corev1.ServiceAffinityNone))
+	g.Expect(stored.Spec.InternalTrafficPolicy).To(Equal(ptr.To(corev1.ServiceInternalTrafficPolicyCluster)))
+	g.Expect(stored.Spec.IPFamilyPolicy).To(Equal(ptr.To(corev1.IPFamilyPolicySingleStack)))
+	g.Expect(stored.Spec.ExternalTrafficPolicy).To(Equal(corev1.ServiceExternalTrafficPolicyCluster))
+	g.Expect(stored.Spec.AllocateLoadBalancerNodePorts).To(Equal(ptr.To(true)))
+	// Port-level server defaults preserved
+	g.Expect(stored.Spec.Ports[0].Protocol).To(Equal(corev1.ProtocolTCP))
+	g.Expect(stored.Spec.Ports[0].TargetPort).To(Equal(intstr.FromInt(80)))
+}
+
+func TestServiceCreateOrPatchUpdateClearsRemovedOverrides(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	owner := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "owner", Namespace: "namespace", UID: "owner-uid"}}
+
+	// The existing Service carries non-default values that were
+	// requested earlier via overrides.
+	current := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "foo",
+			Namespace:         "namespace",
+			CreationTimestamp: metav1.Now(),
+		},
+		Spec: corev1.ServiceSpec{
+			Type:                          corev1.ServiceTypeLoadBalancer,
+			Selector:                      map[string]string{"app": "foo"},
+			Ports:                         []corev1.ServicePort{{Name: "foo", Port: 80, Protocol: corev1.ProtocolTCP, TargetPort: intstr.FromInt(80)}},
+			SessionAffinity:               corev1.ServiceAffinityClientIP,
+			SessionAffinityConfig:         &corev1.SessionAffinityConfig{ClientIP: &corev1.ClientIPConfig{TimeoutSeconds: ptr.To(int32(10800))}},
+			InternalTrafficPolicy:         ptr.To(corev1.ServiceInternalTrafficPolicyLocal),
+			ExternalTrafficPolicy:         corev1.ServiceExternalTrafficPolicyLocal,
+			IPFamilyPolicy:                ptr.To(corev1.IPFamilyPolicyRequireDualStack),
+			AllocateLoadBalancerNodePorts: ptr.To(false),
+			LoadBalancerClass:             ptr.To("metallb.example.com"),
+			LoadBalancerSourceRanges:      []string{"10.0.0.0/8"},
+		},
+		Status: corev1.ServiceStatus{
+			LoadBalancer: corev1.LoadBalancerStatus{
+				Ingress: []corev1.LoadBalancerIngress{{IP: "192.0.2.10"}},
+			},
+		},
+	}
+	client := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(current).Build()
+	h, err := helper.NewHelper(owner, client, nil, scheme.Scheme, ctrl.Log)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	// The overrides were removed from the desired spec. Fields with a
+	// fixed Kubernetes default fall back to that default; fields with
+	// no server default are cleared. IPFamilyPolicy is preserved
+	// because its default depends on cluster configuration.
+	svc, err := NewService(&corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "namespace"},
+		Spec: corev1.ServiceSpec{
+			Type:     corev1.ServiceTypeLoadBalancer,
+			Selector: map[string]string{"app": "foo"},
+			Ports:    []corev1.ServicePort{{Name: "foo", Port: 80, TargetPort: intstr.FromInt(80)}},
+		},
+	}, 0, nil)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	_, err = svc.CreateOrPatch(ctx, h)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	stored := &corev1.Service{}
+	g.Expect(client.Get(ctx, types.NamespacedName{Name: "foo", Namespace: "namespace"}, stored)).To(Succeed())
+	// Removed overrides fall back to the Kubernetes defaults
+	g.Expect(stored.Spec.SessionAffinity).To(Equal(corev1.ServiceAffinityNone))
+	g.Expect(stored.Spec.InternalTrafficPolicy).To(Equal(ptr.To(corev1.ServiceInternalTrafficPolicyCluster)))
+	g.Expect(stored.Spec.ExternalTrafficPolicy).To(Equal(corev1.ServiceExternalTrafficPolicyCluster))
+	g.Expect(stored.Spec.AllocateLoadBalancerNodePorts).To(Equal(ptr.To(true)))
+	// Fields with no server default are cleared
+	g.Expect(stored.Spec.LoadBalancerClass).To(BeNil())
+	g.Expect(stored.Spec.LoadBalancerSourceRanges).To(BeNil())
+	// IPFamilyPolicy keeps the live value: its default depends on the
+	// cluster's service CIDR configuration and cannot be normalized
+	g.Expect(stored.Spec.IPFamilyPolicy).To(Equal(ptr.To(corev1.IPFamilyPolicyRequireDualStack)))
+}
+
+func TestServiceCreateOrPatchUpdateAppliesExplicitOverrides(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	owner := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "owner", Namespace: "namespace", UID: "owner-uid"}}
+
+	current := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "foo",
+			Namespace:         "namespace",
+			CreationTimestamp: metav1.Now(),
+		},
+		Spec: corev1.ServiceSpec{
+			Type:                  corev1.ServiceTypeClusterIP,
+			SessionAffinity:       corev1.ServiceAffinityNone,
+			InternalTrafficPolicy: ptr.To(corev1.ServiceInternalTrafficPolicyCluster),
+			Ports:                 []corev1.ServicePort{{Name: "foo", Port: 80, Protocol: corev1.ProtocolTCP, TargetPort: intstr.FromInt(80)}},
+		},
+	}
+	client := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(current).Build()
+	h, err := helper.NewHelper(owner, client, nil, scheme.Scheme, ctrl.Log)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	// Explicitly supplied desired values must override the live
+	// (server-defaulted) ones.
+	svc, err := NewService(&corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "namespace"},
+		Spec: corev1.ServiceSpec{
+			Type:                  corev1.ServiceTypeClusterIP,
+			SessionAffinity:       corev1.ServiceAffinityClientIP,
+			InternalTrafficPolicy: ptr.To(corev1.ServiceInternalTrafficPolicyLocal),
+			Ports:                 []corev1.ServicePort{{Name: "foo", Port: 80, TargetPort: intstr.FromInt(8080)}},
+		},
+	}, 0, nil)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	_, err = svc.CreateOrPatch(ctx, h)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	stored := &corev1.Service{}
+	g.Expect(client.Get(ctx, types.NamespacedName{Name: "foo", Namespace: "namespace"}, stored)).To(Succeed())
+	g.Expect(stored.Spec.SessionAffinity).To(Equal(corev1.ServiceAffinityClientIP))
+	g.Expect(stored.Spec.InternalTrafficPolicy).To(Equal(ptr.To(corev1.ServiceInternalTrafficPolicyLocal)))
+	g.Expect(stored.Spec.Ports[0].TargetPort).To(Equal(intstr.FromInt(8080)))
+}
+
+func TestServiceCreateOrPatchIdempotentWithServerDefaults(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	owner := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "owner", Namespace: "namespace", UID: "owner-uid"}}
+
+	// The existing Service as the API server would have defaulted it.
+	// creationTimestamp is set explicitly: the fake client does not
+	// stamp it for seeded objects, and the real API server always does.
+	current := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "foo",
+			Namespace:         "namespace",
+			CreationTimestamp: metav1.Now(),
+		},
+		Spec: corev1.ServiceSpec{
+			Type:                     corev1.ServiceTypeClusterIP,
+			Selector:                 map[string]string{"app": "foo"},
+			Ports:                    []corev1.ServicePort{{Name: "foo", Port: 80, Protocol: corev1.ProtocolTCP, TargetPort: intstr.FromInt(80)}},
+			SessionAffinity:          corev1.ServiceAffinityNone,
+			InternalTrafficPolicy:    ptr.To(corev1.ServiceInternalTrafficPolicyCluster),
+			IPFamilyPolicy:           ptr.To(corev1.IPFamilyPolicySingleStack),
+			PublishNotReadyAddresses: false,
+		},
+	}
+	client := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(current).Build()
+	h, err := helper.NewHelper(owner, client, nil, scheme.Scheme, ctrl.Log)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	// Desired spec omits the server-defaulted fields: reconciling must
+	// not trigger an update, otherwise every reconcile emits a write.
+	svc, err := NewService(&corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "namespace"},
+		Spec: corev1.ServiceSpec{
+			Type:     corev1.ServiceTypeClusterIP,
+			Selector: map[string]string{"app": "foo"},
+			Ports:    []corev1.ServicePort{{Name: "foo", Port: 80}},
+		},
+	}, 0, nil)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	_, err = svc.CreateOrPatch(ctx, h)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	// If the mutate function produced a diff (e.g. by overwriting
+	// server-defaulted fields with unset desired values),
+	// controllerutil.CreateOrPatch would have issued an Update that
+	// strips them, and the stored spec would no longer match the
+	// defaulted spec.
+	stored := &corev1.Service{}
+	g.Expect(client.Get(ctx, types.NamespacedName{Name: "foo", Namespace: "namespace"}, stored)).To(Succeed())
+	g.Expect(stored.Spec).To(Equal(current.Spec))
+}
+
+func TestServiceCreateOrPatchIdempotentWithLoadBalancerDefaults(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	owner := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "owner", Namespace: "namespace", UID: "owner-uid"}}
+
+	// The existing LoadBalancer Service as the API server would have
+	// defaulted it. creationTimestamp is set explicitly: the fake
+	// client does not stamp it for seeded objects, and the real API
+	// server always does.
+	current := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "foo",
+			Namespace:         "namespace",
+			CreationTimestamp: metav1.Now(),
+		},
+		Spec: corev1.ServiceSpec{
+			Type:                          corev1.ServiceTypeLoadBalancer,
+			Selector:                      map[string]string{"app": "foo"},
+			Ports:                         []corev1.ServicePort{{Name: "foo", Port: 80, Protocol: corev1.ProtocolTCP, TargetPort: intstr.FromInt(80)}},
+			SessionAffinity:               corev1.ServiceAffinityNone,
+			InternalTrafficPolicy:         ptr.To(corev1.ServiceInternalTrafficPolicyCluster),
+			IPFamilyPolicy:                ptr.To(corev1.IPFamilyPolicySingleStack),
+			ExternalTrafficPolicy:         corev1.ServiceExternalTrafficPolicyCluster,
+			AllocateLoadBalancerNodePorts: ptr.To(true),
+		},
+		Status: corev1.ServiceStatus{
+			LoadBalancer: corev1.LoadBalancerStatus{
+				Ingress: []corev1.LoadBalancerIngress{{IP: "192.0.2.10"}},
+			},
+		},
+	}
+	client := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(current).Build()
+	h, err := helper.NewHelper(owner, client, nil, scheme.Scheme, ctrl.Log)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	// Desired spec omits the server-defaulted fields: the normalized
+	// values must match what the API server already stored, so
+	// reconciling does not trigger an update.
+	svc, err := NewService(&corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "namespace"},
+		Spec: corev1.ServiceSpec{
+			Type:     corev1.ServiceTypeLoadBalancer,
+			Selector: map[string]string{"app": "foo"},
+			Ports:    []corev1.ServicePort{{Name: "foo", Port: 80}},
+		},
+	}, 0, nil)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	_, err = svc.CreateOrPatch(ctx, h)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	stored := &corev1.Service{}
+	g.Expect(client.Get(ctx, types.NamespacedName{Name: "foo", Namespace: "namespace"}, stored)).To(Succeed())
+	g.Expect(stored.Spec).To(Equal(current.Spec))
+}
