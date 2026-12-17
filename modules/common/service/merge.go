@@ -18,19 +18,31 @@ package service
 
 import (
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 // MergeServicePorts merges desired service port specs into existing ports
 // matched by name. It starts from the desired port and preserves only the
-// server-defaulted fields (Protocol, TargetPort) from the existing port when
-// the desired spec doesn't explicitly set them. All other fields come from the
-// desired spec.
+// server-defaulted Protocol from the existing port when the desired spec
+// doesn't explicitly set it. All other fields come from the desired spec.
+//
+// An omitted TargetPort is normalized to the desired Port, matching the
+// Kubernetes defaulting rule (a Service created with the same spec would get
+// TargetPort = Port). This keeps create and update behavior consistent when
+// the desired Port changes. Callers that need to keep backend routing on the
+// original port must supply an explicit TargetPort in the desired spec.
 //
 // When port counts differ or a desired port name is not found in existing, the
 // existing slice is replaced with the desired ports.
 func MergeServicePorts(existing *[]corev1.ServicePort, desired []corev1.ServicePort) {
 	if len(*existing) != len(desired) {
 		*existing = desired
+		return
+	}
+	// Both empty: nothing to merge. Return without touching *existing so
+	// a nil slice is not replaced by an empty one (the difference would
+	// be detected as a change on every reconcile).
+	if len(desired) == 0 {
 		return
 	}
 
@@ -45,13 +57,15 @@ func MergeServicePorts(existing *[]corev1.ServicePort, desired []corev1.ServiceP
 			*existing = desired
 			return
 		}
-		// Preserve server-defaulted fields from the existing port
-		// only when the desired spec doesn't explicitly set them.
+		// Preserve the server-defaulted Protocol from the existing port
+		// only when the desired spec doesn't explicitly set it.
 		if d.Protocol == "" {
 			d.Protocol = (*existing)[idx].Protocol
 		}
-		if d.TargetPort.IntValue() == 0 && d.TargetPort.StrVal == "" {
-			d.TargetPort = (*existing)[idx].TargetPort
+		// Normalize an omitted TargetPort to the desired Port, matching
+		// Kubernetes defaulting, instead of retaining the live target.
+		if d.TargetPort == (intstr.IntOrString{}) {
+			d.TargetPort = intstr.FromInt32(d.Port)
 		}
 		(*existing)[idx] = d
 	}

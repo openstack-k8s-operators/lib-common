@@ -32,7 +32,7 @@ func TestMergeServicePorts(t *testing.T) {
 		want     []corev1.ServicePort
 	}{
 		{
-			name: "Preserves TargetPort from existing when desired omits it",
+			name: "Omitted TargetPort is derived from desired Port",
 			existing: []corev1.ServicePort{
 				{
 					Name:       "http",
@@ -51,6 +51,57 @@ func TestMergeServicePorts(t *testing.T) {
 				{
 					Name:       "http",
 					Port:       80,
+					Protocol:   corev1.ProtocolTCP,
+					TargetPort: intstr.FromInt(80),
+				},
+			},
+		},
+		{
+			name: "Omitted TargetPort follows a changed desired Port, not the live target",
+			existing: []corev1.ServicePort{
+				{
+					Name:       "http",
+					Port:       80,
+					Protocol:   corev1.ProtocolTCP,
+					TargetPort: intstr.FromInt(80),
+				},
+			},
+			desired: []corev1.ServicePort{
+				{
+					Name: "http",
+					Port: 8080,
+				},
+			},
+			want: []corev1.ServicePort{
+				{
+					Name:       "http",
+					Port:       8080,
+					Protocol:   corev1.ProtocolTCP,
+					TargetPort: intstr.FromInt(8080),
+				},
+			},
+		},
+		{
+			name: "Explicit desired TargetPort is kept unchanged",
+			existing: []corev1.ServicePort{
+				{
+					Name:       "http",
+					Port:       80,
+					Protocol:   corev1.ProtocolTCP,
+					TargetPort: intstr.FromInt(80),
+				},
+			},
+			desired: []corev1.ServicePort{
+				{
+					Name:       "http",
+					Port:       8080,
+					TargetPort: intstr.FromInt(80),
+				},
+			},
+			want: []corev1.ServicePort{
+				{
+					Name:       "http",
+					Port:       8080,
 					Protocol:   corev1.ProtocolTCP,
 					TargetPort: intstr.FromInt(80),
 				},

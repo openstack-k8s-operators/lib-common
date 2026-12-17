@@ -27,6 +27,9 @@ import (
 // desired spec, which ensures that new fields added in future Kubernetes
 // versions are not silently dropped.
 //
+// The merged containers are emitted in the desired order. This matters for
+// init containers, whose order defines the initialization sequence.
+//
 // When container counts differ or a desired container name is not found in
 // existing, the existing slice is replaced with the desired containers.
 func MergeContainersByName(existing *[]corev1.Container, desired []corev1.Container) {
@@ -34,14 +37,21 @@ func MergeContainersByName(existing *[]corev1.Container, desired []corev1.Contai
 		*existing = desired
 		return
 	}
-
-	existingByName := make(map[string]int, len(*existing))
-	for i := range *existing {
-		existingByName[(*existing)[i].Name] = i
+	// Both empty: nothing to merge. Return without touching *existing so
+	// a nil slice is not replaced by an empty one (the difference would
+	// be detected as a change on every reconcile).
+	if len(desired) == 0 {
+		return
 	}
 
+	existingByName := make(map[string]*corev1.Container, len(*existing))
+	for i := range *existing {
+		existingByName[(*existing)[i].Name] = &(*existing)[i]
+	}
+
+	merged := make([]corev1.Container, 0, len(desired))
 	for _, d := range desired {
-		idx, ok := existingByName[d.Name]
+		e, ok := existingByName[d.Name]
 		if !ok {
 			*existing = desired
 			return
@@ -49,14 +59,15 @@ func MergeContainersByName(existing *[]corev1.Container, desired []corev1.Contai
 		// Preserve server-defaulted fields from the existing container
 		// only when the desired spec doesn't explicitly set them.
 		if d.ImagePullPolicy == "" {
-			d.ImagePullPolicy = (*existing)[idx].ImagePullPolicy
+			d.ImagePullPolicy = e.ImagePullPolicy
 		}
 		if d.TerminationMessagePath == "" {
-			d.TerminationMessagePath = (*existing)[idx].TerminationMessagePath
+			d.TerminationMessagePath = e.TerminationMessagePath
 		}
 		if d.TerminationMessagePolicy == "" {
-			d.TerminationMessagePolicy = (*existing)[idx].TerminationMessagePolicy
+			d.TerminationMessagePolicy = e.TerminationMessagePolicy
 		}
-		(*existing)[idx] = d
+		merged = append(merged, d)
 	}
+	*existing = merged
 }

@@ -71,7 +71,7 @@ func TestMergeContainersByName(t *testing.T) {
 			},
 		},
 		{
-			name: "multi-container merge by name not order",
+			name: "multi-container merge by name with desired order",
 			existing: []corev1.Container{
 				{Name: "sidecar", Image: "sidecar:v1", ImagePullPolicy: corev1.PullAlways},
 				{Name: "main", Image: "main:v1", ImagePullPolicy: corev1.PullIfNotPresent},
@@ -81,19 +81,42 @@ func TestMergeContainersByName(t *testing.T) {
 				{Name: "sidecar", Image: "sidecar:v2"},
 			},
 			verify: func(t *testing.T, containers []corev1.Container) {
-				// Order should be preserved (existing order)
-				if containers[0].Name != "sidecar" || containers[0].Image != "sidecar:v2" {
-					t.Errorf("sidecar not merged: %+v", containers[0])
+				// Order should follow the desired spec
+				if containers[0].Name != "main" || containers[0].Image != "main:v2" {
+					t.Errorf("main not merged: %+v", containers[0])
 				}
-				if containers[1].Name != "main" || containers[1].Image != "main:v2" {
-					t.Errorf("main not merged: %+v", containers[1])
+				if containers[1].Name != "sidecar" || containers[1].Image != "sidecar:v2" {
+					t.Errorf("sidecar not merged: %+v", containers[1])
 				}
-				// ImagePullPolicy preserved
-				if containers[0].ImagePullPolicy != corev1.PullAlways {
+				// ImagePullPolicy preserved by name
+				if containers[0].ImagePullPolicy != corev1.PullIfNotPresent {
+					t.Errorf("main ImagePullPolicy lost")
+				}
+				if containers[1].ImagePullPolicy != corev1.PullAlways {
 					t.Errorf("sidecar ImagePullPolicy lost")
 				}
-				if containers[1].ImagePullPolicy != corev1.PullIfNotPresent {
-					t.Errorf("main ImagePullPolicy lost")
+			},
+		},
+		{
+			name: "init container reorder follows desired order",
+			existing: []corev1.Container{
+				{Name: "use", Image: "use:v1", ImagePullPolicy: corev1.PullIfNotPresent},
+				{Name: "prepare", Image: "prepare:v1", ImagePullPolicy: corev1.PullIfNotPresent},
+			},
+			desired: []corev1.Container{
+				{Name: "prepare", Image: "prepare:v2"},
+				{Name: "use", Image: "use:v2"},
+			},
+			verify: func(t *testing.T, containers []corev1.Container) {
+				// Init containers must run in the desired order
+				if containers[0].Name != "prepare" || containers[0].Image != "prepare:v2" {
+					t.Errorf("prepare should be first: %+v", containers[0])
+				}
+				if containers[1].Name != "use" || containers[1].Image != "use:v2" {
+					t.Errorf("use should be second: %+v", containers[1])
+				}
+				if containers[0].ImagePullPolicy != corev1.PullIfNotPresent {
+					t.Errorf("prepare ImagePullPolicy lost")
 				}
 			},
 		},

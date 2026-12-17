@@ -26,7 +26,8 @@ import (
 // server-defaulted fields (TerminationMessagePath, TerminationMessagePolicy,
 // ImagePullPolicy) from the existing container. All other fields come from the
 // desired spec, which ensures that new fields added in future Kubernetes
-// versions are not silently dropped.
+// versions are not silently dropped. The merged containers are emitted in the
+// desired order.
 //
 // When container counts differ or a desired container name is not found in
 // existing, the existing slice is replaced with the desired containers.

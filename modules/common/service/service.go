@@ -564,27 +564,62 @@ func (s *Service) CreateOrPatch(
 			delete(service.Annotations, key)
 		}
 
-		// Copy only operator-controlled fields from the desired spec.
-		// The existing spec is kept as the base so that
-		// server-defaulted fields (e.g. SessionAffinity,
-		// IPFamilyPolicy, InternalTrafficPolicy, ClusterIPs) are
-		// preserved automatically, avoiding unnecessary reconcile
-		// loops. If Kubernetes adds new defaulted fields in the
-		// future, they are preserved without code changes here.
-		service.Spec.Selector = s.service.Spec.Selector
-		service.Spec.Type = s.service.Spec.Type
-		service.Spec.ClusterIP = s.service.Spec.ClusterIP
-		service.Spec.PublishNotReadyAddresses = s.service.Spec.PublishNotReadyAddresses
-		service.Spec.ExternalTrafficPolicy = s.service.Spec.ExternalTrafficPolicy
-		service.Spec.LoadBalancerClass = s.service.Spec.LoadBalancerClass
-		service.Spec.LoadBalancerSourceRanges = s.service.Spec.LoadBalancerSourceRanges
-		service.Spec.AllocateLoadBalancerNodePorts = s.service.Spec.AllocateLoadBalancerNodePorts
+		// On creation the object is empty, so apply the complete
+		// desired spec: every field the caller requested (e.g.
+		// SessionAffinity, ExternalName, IPFamilyPolicy,
+		// InternalTrafficPolicy) must reach the API server, and
+		// fields left unset get their server defaults.
+		//
+		// On update the existing spec is kept as the base so that
+		// server-defaulted fields are preserved, avoiding unnecessary
+		// reconcile loops. Explicitly supplied desired values are
+		// applied on top; fields omitted from the desired spec keep
+		// the existing (server-defaulted) value.
+		if service.CreationTimestamp.IsZero() {
+			service.Spec = *s.service.Spec.DeepCopy()
+		} else {
+			service.Spec.Selector = s.service.Spec.Selector
+			if s.service.Spec.Type != "" {
+				service.Spec.Type = s.service.Spec.Type
+			}
+			if s.service.Spec.ClusterIP != "" {
+				service.Spec.ClusterIP = s.service.Spec.ClusterIP
+			}
+			service.Spec.PublishNotReadyAddresses = s.service.Spec.PublishNotReadyAddresses
+			if s.service.Spec.ExternalName != "" {
+				service.Spec.ExternalName = s.service.Spec.ExternalName
+			}
+			if s.service.Spec.SessionAffinity != "" {
+				service.Spec.SessionAffinity = s.service.Spec.SessionAffinity
+			}
+			if s.service.Spec.SessionAffinityConfig != nil {
+				service.Spec.SessionAffinityConfig = s.service.Spec.SessionAffinityConfig
+			}
+			if s.service.Spec.IPFamilyPolicy != nil {
+				service.Spec.IPFamilyPolicy = s.service.Spec.IPFamilyPolicy
+			}
+			if s.service.Spec.InternalTrafficPolicy != nil {
+				service.Spec.InternalTrafficPolicy = s.service.Spec.InternalTrafficPolicy
+			}
+			if s.service.Spec.ExternalTrafficPolicy != "" {
+				service.Spec.ExternalTrafficPolicy = s.service.Spec.ExternalTrafficPolicy
+			}
+			if s.service.Spec.LoadBalancerClass != nil {
+				service.Spec.LoadBalancerClass = s.service.Spec.LoadBalancerClass
+			}
+			if s.service.Spec.LoadBalancerSourceRanges != nil {
+				service.Spec.LoadBalancerSourceRanges = s.service.Spec.LoadBalancerSourceRanges
+			}
+			if s.service.Spec.AllocateLoadBalancerNodePorts != nil {
+				service.Spec.AllocateLoadBalancerNodePorts = s.service.Spec.AllocateLoadBalancerNodePorts
+			}
 
-		// Merge ports by name to preserve server-defaulted fields
-		// (e.g. TargetPort, Protocol) and avoid unnecessary reconcile
-		// loops. Falls back to full replacement if port sets don't
-		// match by name.
-		MergeServicePorts(&service.Spec.Ports, s.service.Spec.Ports)
+			// Merge ports by name to preserve server-defaulted fields
+			// (e.g. TargetPort, Protocol) and avoid unnecessary
+			// reconcile loops. Falls back to full replacement if port
+			// sets don't match by name.
+			MergeServicePorts(&service.Spec.Ports, s.service.Spec.Ports)
+		}
 
 		err := controllerutil.SetControllerReference(h.GetBeforeObject(), service, h.GetScheme())
 		if err != nil {
