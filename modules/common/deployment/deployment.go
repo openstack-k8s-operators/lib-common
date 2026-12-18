@@ -70,6 +70,7 @@ func (d *Deployment) CreateOrPatch(
 		pod.SetPullPolicyDefaults(&deployment.Spec.Template.Spec)
 		deployment.Spec.Replicas = d.deployment.Spec.Replicas
 		deployment.Spec.Strategy = d.deployment.Spec.Strategy
+		deployment.Spec.MinReadySeconds = d.deployment.Spec.MinReadySeconds
 
 		err := controllerutil.SetControllerReference(h.GetBeforeObject(), deployment, h.GetScheme())
 		if err != nil {
